@@ -22,7 +22,7 @@ v1 的完整请求/响应定义见 [OpenAPI](../contracts/openapi.json)：
 
 | 路径 | 用途 |
 | --- | --- |
-| `/api/v2/auth/*` | 开发验证码、注册、登录、退出、找回/修改密码、昵称及管理员用户管理 |
+| `/api/v2/auth/*` | [邮箱及手机验证码](ACCOUNT-VERIFICATION.md)、注册、登录、退出、找回/修改密码、昵称及管理员用户管理 |
 | `/api/v2/tasks/*` | 活动作业恢复、历史重命名/复制/删除、逐对象排版编辑 |
 | `/api/v2/tasks/{taskId}/export` | PNG/JPG/PDF，`scale=1|2` 和当前 `expectedRevision` |
 | `/api/v2/materials/*` | 私有/公共素材、缩略图、收藏、裁剪、生成和非作者审核 |

@@ -88,6 +88,7 @@ def me(service: Service, current: RawSession):
     return {
         "account": accounts.account_view(account) if account else None,
         "verificationMode": service.settings.verification_mode,
+        "verificationChannels": accounts.verification_channels(service.settings),
         "anonymousTaskCount": anonymous_count if not account else 0,
     }
 

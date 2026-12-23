@@ -49,12 +49,22 @@ class Settings(BaseSettings):
     job_queue_limit: int = Field(default=20, ge=1, le=20)
     session_ttl_days: int = Field(default=7, ge=1, le=7)
     cookie_secure: bool = False
-    verification_mode: Literal["development", "smtp"] = "development"
+    verification_mode: Literal["development", "smtp", "live"] = "development"
     smtp_host: str | None = None
     smtp_port: int = Field(default=465, ge=1, le=65535)
+    smtp_security: Literal["auto", "ssl", "starttls"] = "auto"
     smtp_user: str | None = None
     smtp_password: SecretStr | None = None
     smtp_from: str | None = None
+    sms_provider: Literal["disabled", "huawei"] = "disabled"
+    huawei_sms_endpoint: str | None = None
+    huawei_sms_app_key: SecretStr | None = None
+    huawei_sms_app_secret: SecretStr | None = None
+    huawei_sms_sender: str | None = None
+    huawei_sms_template_id: str | None = None
+    huawei_sms_signature: str | None = None
+    verification_email_daily_limit: int = Field(default=100, ge=0)
+    verification_sms_daily_limit: int = Field(default=30, ge=0)
     image_mode: Literal["mock", "real"] = "mock"
     image_base_url: str | None = None
     image_api_key: SecretStr | None = None
