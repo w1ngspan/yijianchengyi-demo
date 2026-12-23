@@ -8,6 +8,7 @@ import LayoutEditor from '../components/LayoutEditor.vue'
 import { useCreator } from '../composables/useCreator'
 import { fieldKeys, fieldLabels, styleLabels } from '../api/types'
 import { modelFallbackWarning } from '../api/modelFallback'
+import { firstOverflowField, textOverflowFeedback } from '../api/errorFeedback'
 import type { FieldKey } from '../api/types'
 import type { LayoutResult } from '../api/extensions'
 import { useServiceStore } from '../stores/service'
@@ -16,19 +17,22 @@ const service = useServiceStore()
 const route = useRoute()
 /** 在项目上下文里打开时，非空；用于"返回项目"和锁定作品类型。 */
 const projectId = computed(() => (typeof route.params.projectId === 'string' ? route.params.projectId : ''))
-const { task, draft, template, visibleTemplates, loading, busy, operation, error, requestId, conflict,
-  saveError, dirty, recovered, recoveryText, checked, job, pollPaused, waitLong, step, currentPreview, canConfirm, saveLabel, progressLabel, sessionLost, crossSessionRecovery, restoringJob, styleFilter, recommendedIds, beforeFields, proposedFields, exportScale } = c
+const { task, draft, template, visibleTemplates, loading, busy, operation, error, requestId, errorCode, errorDetails, conflict,
+  saveError, dirty, recovered, recoveryText, checked, job, pollPaused, waitLong, waitStartedAt, step, currentPreview, canConfirm, saveLabel, progressLabel, sessionLost, crossSessionRecovery, restoringJob, styleFilter, recommendedIds, beforeFields, proposedFields, exportScale } = c
 const zoomOpen = ref(false)
 const materialOpen = ref(false)
+const rawTextElement = ref<HTMLTextAreaElement | null>(null)
 const zoom = ref(100)
 const previewFailed = ref(false)
 const previewUrl = computed(() => currentPreview.value ? `/api/assets/${task.value!.previewAssetId}/file` : '')
 watch(previewUrl, () => { previewFailed.value = false; zoomOpen.value = false })
-const analysisValid = computed(() => !!task.value?.analysis && !dirty.value)
+const analysisValid = computed(() => !!task.value?.analysis && !dirty.value && task.value?.phase !== 'failed')
 const fallbackWarning = computed(() => analysisValid.value
   ? modelFallbackWarning(task.value?.analysisMode, task.value?.analysis?.warnings) : '')
 const analysisNotice = computed(() => {
-  if (analysisValid.value && task.value?.analysisMode === 'mock') return '本次分析由 Mock 本地规则完成，结果请逐项确认'
+  if (analysisValid.value && task.value?.analysisMode === 'mock') return fallbackWarning.value
+    ? '真实模型未返回有效结果，本次分析由本地规则自动回退完成，请逐项确认'
+    : '本次分析由 Mock 本地规则完成，结果请逐项确认'
   if (analysisValid.value && task.value?.analysisMode === 'real') return '本次分析由真实模型完成，结果请逐项确认'
   if (service.health?.mode === 'real') return '将尝试真实模型，结果请逐项确认'
   return service.health?.mode === 'mock' ? 'Mock 确定性提取，不调用真实大模型' : '正在确认服务模式…'
@@ -40,6 +44,17 @@ const recommendationCount = computed(() => c.templates.value.filter(item =>
   item.scenario === draft.scenario && recommendedIds.value.includes(item.id)).length)
 const nextLabel = computed(() => recommendationCount.value
   ? `已推荐 ${recommendationCount.value} 款模板` : '分析完成，请手动选择模板')
+const overflowFeedback = computed(() => error.value && errorCode.value === 'TEXT_OVERFLOW'
+  ? textOverflowFeedback(errorDetails.value, !!draft.templateId) : null)
+function editAfterFailure() {
+  const field = firstOverflowField(errorDetails.value)
+  error.value = ''
+  void nextTick(() => {
+    const target = (field ? document.getElementById(`field-${field}`) : null) || rawTextElement.value
+    target?.scrollIntoView?.({ block: 'center' })
+    target?.focus({ preventScroll: true })
+  })
+}
 async function goToTemplates() {
   styleFilter.value = 'all'
   await nextTick()
@@ -60,7 +75,29 @@ function layoutSaved(result: LayoutResult) { previewFailed.value = false; c.appl
     <div class="creator-heading"><div><RouterLink :to="projectId ? '/projects/' + projectId : '/'" class="back-link"><AppIcon name="back" :size="16" />{{ projectId ? '返回项目' : '返回工作台' }}</RouterLink><h1>{{ task?.displayName || task?.fields.title || '开始一份新创作' }}</h1></div><div class="creator-heading-actions"><span :class="['save-state', { unsaved: dirty || saveError || conflict }]"><span :class="{ spinner: c.saving.value }" /><AppIcon v-if="!c.saving.value && !dirty && task" name="check" :size="15" />{{ saveLabel }}</span><button class="button outline compact" :disabled="busy || pollPaused || conflict || sessionLost || !draft.rawText.trim()" @click="c.save">保存草稿</button></div></div>
     <ol class="stepper" aria-label="创作步骤"><li v-for="(label, index) in ['输入与推荐', '补充与确认', '预览与下载']" :key="label" :class="{ current: step === index + 1, complete: step > index + 1 }"><button :disabled="busy || pollPaused || (index > 0 && (!task?.analysis || !draft.templateId)) || (index === 2 && !currentPreview)" @click="step = index + 1"><span class="step-dot"><AppIcon v-if="step > index + 1" name="check" :size="14" /><template v-else>{{ index + 1 }}</template></span>{{ label }}</button></li></ol>
     <p v-if="fallbackWarning" class="inline-notice model-fallback-notice" role="status">{{ fallbackWarning }}</p>
-    <div v-if="error" class="error-card creator-error" role="alert"><AppIcon name="warning" /><div><strong>{{ error }}</strong><small v-if="requestId">请求编号：{{ requestId }}</small><button v-if="sessionLost" class="text-button" @click="c.reconnect">重新连接会话</button><button v-else-if="conflict" class="text-button" @click="c.reloadServer">重新载入服务器版本</button><button v-else-if="!pollPaused && (job || task?.phase === 'rendering')" class="text-button" @click="c.retryJob">继续查看任务</button><button v-else-if="saveError" class="text-button" @click="c.save">重试保存</button><button v-else-if="loading || !visibleTemplates.length" class="text-button" @click="c.initialize(task?.id)">重新连接</button><button class="text-button" @click="error = ''">关闭提示</button></div></div>
+    <div v-if="error" class="error-card creator-error" role="alert">
+      <AppIcon name="warning" />
+      <div>
+        <strong>{{ error }}</strong>
+        <template v-if="overflowFeedback">
+          <p class="overflow-summary">请先修正以下内容：</p>
+          <ul v-if="overflowFeedback.items.length" class="overflow-details">
+            <li v-for="item in overflowFeedback.items" :key="item">{{ item }}</li>
+          </ul>
+          <p v-else class="overflow-generic">{{ overflowFeedback.generic }}</p>
+        </template>
+        <small v-if="requestId">请求编号：{{ requestId }}</small>
+        <div class="error-actions">
+          <button v-if="sessionLost" class="text-button" @click="c.reconnect">重新连接会话</button>
+          <button v-else-if="conflict" class="text-button" @click="c.reloadServer">重新载入服务器版本</button>
+          <button v-else-if="pollPaused || job || task?.phase === 'rendering'" class="text-button" @click="c.retryJob">{{ pollPaused ? '恢复查询' : '继续查看任务' }}</button>
+          <button v-else-if="saveError" class="text-button" @click="c.save">重试保存</button>
+          <button v-else-if="loading || !visibleTemplates.length" class="text-button" @click="c.initialize(task?.id)">重新连接</button>
+          <button v-else-if="task?.phase === 'failed' || errorCode === 'TEXT_OVERFLOW'" class="text-button" @click="editAfterFailure">修改后重试</button>
+          <button class="text-button" @click="error = ''">关闭提示</button>
+        </div>
+      </div>
+    </div>
     <div v-if="recovered" class="recovery-card"><strong>{{ crossSessionRecovery ? '已建立新会话，请选择是否复制原文字' : conflict ? '已保留本地修改' : '发现上次未保存的内容' }}</strong><p>{{ crossSessionRecovery ? '原会话的作品和图片不会自动带入。选择复制文字后，才会建立新会话的草稿；如需原图片，请重新上传。' : '本地副本只属于当前会话。可以恢复到编辑区，也可以展开复制文本后，再决定使用哪个版本。' }}</p><details><summary>查看保留的内容</summary><textarea :value="recoveryText" readonly aria-label="本地保留的内容" /></details><div class="inline-actions"><button v-if="!conflict && !sessionLost" class="button outline compact" @click="c.restore">{{ crossSessionRecovery ? '复制文字到新会话' : '恢复到编辑区' }}</button><button class="text-button" @click="c.discardRecovery">忽略这份副本</button></div></div>
     <div v-if="loading" class="empty-state"><span class="spinner" /><p>正在准备创作空间…</p></div>
     <div v-else class="creator-grid">
@@ -70,7 +107,7 @@ function layoutSaved(result: LayoutResult) { previewFailed.value = false; c.appl
             <div class="panel-heading"><div><span class="eyebrow">第一步</span><h2>先说说，你的想法。</h2></div><span class="number-tag">01</span></div>
             <template v-if="!projectId"><label class="field-label">作品类型</label><div class="scenario-options"><button :class="{ selected: draft.scenario === 'poster' }" @click="c.changeScenario('poster')"><AppIcon name="file" :size="16" /><span>竖版海报<small>1080 × 1440</small></span></button><button :class="{ selected: draft.scenario === 'article_image' }" @click="c.changeScenario('article_image')"><AppIcon name="image" :size="16" /><span>公众号配图<small>1200 × 675</small></span></button></div></template>
             <label class="field-label" for="raw-text">创作内容<span class="required">必填</span></label><p class="field-help">写下标题、正文、时间、地点等信息，也可以从示例开始。</p>
-            <textarea id="raw-text" v-model="draft.rawText" class="raw-input" maxlength="10000" placeholder="例如：做一张校园读书会海报。标题：秋日读书会。时间：2026年11月7日14:00。地点：图书馆一楼交流区。正文：带上一本喜欢的书，分享你的阅读故事。" /><div class="input-foot"><span>已填 {{ Array.from(draft.rawText).length }} / 10000 字</span><span>{{ task ? '停止输入 0.8 秒后自动同步' : c.localStorageError.value ? '浏览器暂存不可用，请点击“保存草稿”' : '新稿暂存在此浏览器；保存后进入历史作品' }}</span></div>
+            <textarea id="raw-text" ref="rawTextElement" v-model="draft.rawText" class="raw-input" maxlength="10000" placeholder="例如：做一张校园读书会海报。标题：秋日读书会。时间：2026年11月7日14:00。地点：图书馆一楼交流区。正文：带上一本喜欢的书，分享你的阅读故事。" /><div class="input-foot"><span>已填 {{ Array.from(draft.rawText).length }} / 10000 字</span><span>{{ task ? '停止输入 0.8 秒后自动同步' : c.localStorageError.value ? '浏览器暂存不可用，请点击“保存草稿”' : '新稿暂存在此浏览器；保存后进入历史作品' }}</span></div>
             <div v-if="!task" class="sample-actions"><span>试试示例</span><button class="sample-chip" @click="c.sample(true)">完整活动文案<AppIcon name="arrow" :size="13" /></button><button class="sample-chip" @click="c.sample(false)">缺失信息文案<AppIcon name="arrow" :size="13" /></button></div>
             <div class="recommendation-action"><button class="button outline" :disabled="!draft.rawText.trim()" @click="c.analyze">分析需求并推荐模板<AppIcon name="spark" :size="17" /></button><p class="field-help">先分析文字，再参考推荐手动选择模板。也可直接选择下方模板。</p></div>
             <div class="section-divider" />
@@ -117,7 +154,7 @@ function layoutSaved(result: LayoutResult) { previewFailed.value = false; c.appl
             <p>服务器可能仍在处理。继续查看原任务即可，无需重新提交。</p>
             <button class="button primary" :disabled="busy" @click="c.retryJob">继续查看任务</button>
           </div>
-          <CreatorProgress v-else-if="job || restoringJob" :job="job" :label="progressLabel" :wait-long="waitLong" />
+          <CreatorProgress v-else-if="job || restoringJob" :job="job" :label="progressLabel" :wait-long="waitLong" :started-at="waitStartedAt" />
           <div v-else-if="choosing" class="creator-next" role="status">
             <AppIcon name="check" :size="30" />
             <h3>{{ nextLabel }}</h3>
@@ -166,4 +203,14 @@ function layoutSaved(result: LayoutResult) { previewFailed.value = false; c.appl
 .creator-next p { margin: 0; color: #466154; font-size: 14px; line-height: 1.7; }
 .creator-next .creator-warning { color: #89411c; }
 .template-picker-heading:focus-visible { outline: 2px solid #567946; outline-offset: 3px; }
+.creator-error > div { min-width: 0; }
+.overflow-summary { margin: 8px 0 2px; font-weight: 500; }
+.overflow-details { margin: 0 0 6px; padding-left: 20px; line-height: 1.85; overflow-wrap: anywhere; }
+.overflow-generic { margin: 4px 0 6px; }
+.error-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 14px; }
+.error-actions .text-button { margin-right: 0; }
+@media (max-width: 600px) {
+  .creator-error { padding: 14px; gap: 9px; }
+  .overflow-details { padding-left: 18px; }
+}
 </style>

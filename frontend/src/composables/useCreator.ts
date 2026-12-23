@@ -26,6 +26,8 @@ export function useCreator() {
   const operation = ref('')
   const error = ref('')
   const requestId = ref('')
+  const errorCode = ref('')
+  const errorDetails = ref<Record<string, unknown>>({})
   const conflict = ref(false)
   const sessionLost = ref(false)
   const crossSessionRecovery = ref(false)
@@ -38,6 +40,7 @@ export function useCreator() {
   const restoringJob = ref(false)
   const pollPaused = ref(false)
   const waitLong = ref(false)
+  const waitStartedAt = ref(Date.now())
   const step = ref(1)
   const styleFilter = ref('all')
   const recommendedIds = ref<string[]>([])
@@ -53,6 +56,7 @@ export function useCreator() {
   let createRequest: Promise<void> | undefined
   let initialized = false
   let recoverySource: string | undefined
+  let timedJob = ''
   const busy = computed(() => !!operation.value || loading.value || restoringJob.value)
   const dirty = computed(() => !equal(draft, baseline.value))
   const visibleTemplates = computed(() => templates.value.filter(item => item.scenario === draft.scenario &&
@@ -78,6 +82,8 @@ export function useCreator() {
   function showError(cause: unknown) {
     error.value = errorText(cause)
     requestId.value = cause instanceof ApiError ? cause.requestId : ''
+    errorCode.value = cause instanceof ApiError ? cause.code : ''
+    errorDetails.value = cause instanceof ApiError ? cause.details || {} : {}
     if (cause instanceof ApiError && cause.status === 401) {
       persist(); sessionLost.value = true; recovered.value = clone(draft)
       error.value = '会话已失效。当前文字已保留；重新连接后，可明确选择将文字复制到新会话。'
@@ -86,6 +92,11 @@ export function useCreator() {
       conflict.value = true; recovered.value = clone(draft); persist()
       error.value = '这份作品已在其他页面更新。你的文字已保留，请复制内容或重新载入服务器版本。'
     }
+  }
+  function trackWait(jobId: string) {
+    if (timedJob === jobId) return
+    timedJob = jobId
+    waitStartedAt.value = Date.now()
   }
   async function detail(id: string | null) {
     const sequence = ++templateSequence
@@ -129,7 +140,8 @@ export function useCreator() {
   }, { deep: true, flush: 'sync' })
 
   async function initialize(id?: string) {
-    loading.value = true; error.value = ''; conflict.value = false; saveError.value = ''; recovered.value = null
+    loading.value = true; error.value = ''; requestId.value = ''; errorCode.value = ''; errorDetails.value = {}
+    conflict.value = false; saveError.value = ''; recovered.value = null; timedJob = ''; waitStartedAt.value = Date.now()
     sessionLost.value = false; crossSessionRecovery.value = false
     recoverySource = undefined
     pollAbort.abort(); pollAbort = new AbortController(); job.value = null; restoringJob.value = false; pollPaused.value = false; operation.value = ''
@@ -142,6 +154,14 @@ export function useCreator() {
         const result = await api.task(id)
         adopt(result); await detail(result.templateId)
         step.value = result.previewAssetId && result.previewRevision === result.revision ? 3 : result.analysis && result.templateId ? 2 : 1
+        if (result.phase === 'failed' && result.lastError) {
+          showError(new ApiError(
+            result.lastError.code === 'TEXT_OVERFLOW' ? 422 : 503,
+            result.lastError.code,
+            result.lastError.message,
+            result.lastError.details || {},
+          ))
+        }
         const local = readDraft(scope, id, baseline.value)
         const comparison = local || readDraft(scope, id)
         beforeFields.value = comparison?.beforeFields || null
@@ -163,7 +183,7 @@ export function useCreator() {
   async function reconnect() {
     const retained = clone(draft)
     const oldScope = scope
-    loading.value = true; error.value = ''
+    loading.value = true; error.value = ''; requestId.value = ''; errorCode.value = ''; errorDetails.value = {}
     try {
       await ensureSession(true)
       const nextScope = getSessionScope()
@@ -195,7 +215,7 @@ export function useCreator() {
   async function perform(label: string, action: () => Promise<void>) {
     if (busy.value || sessionLost.value) return
     const signal = pollAbort.signal
-    operation.value = label; error.value = ''; requestId.value = ''
+    operation.value = label; error.value = ''; requestId.value = ''; errorCode.value = ''; errorDetails.value = {}
     try { await action() } catch (cause) { if (!signal.aborted) showError(cause) }
     finally { if (!signal.aborted) operation.value = '' }
   }
@@ -233,7 +253,12 @@ export function useCreator() {
         if (!id) {
           const refreshed = await pollRead(() => api.task(taskId), signal)
           if (signal.aborted) return
-          if (refreshed.activeJob) { id = refreshed.activeJob.id; job.value = refreshed.activeJob; writeJob(scope, taskId, id) }
+          if (refreshed.activeJob) {
+            id = refreshed.activeJob.id
+            job.value = refreshed.activeJob
+            trackWait(id)
+            writeJob(scope, taskId, id)
+          }
           else if (!processing(refreshed)) {
             adopt(refreshed); persist(); step.value = refreshed.previewAssetId ? 3 : refreshed.templateId && refreshed.analysis ? 2 : 1
             return
@@ -254,6 +279,7 @@ export function useCreator() {
           }
           if (signal.aborted) return
           job.value = result
+          trackWait(result.id)
           if (['succeeded', 'failed', 'superseded'].includes(result.status)) {
             const resultTask = await pollRead(() => api.task(taskId), signal)
             if (signal.aborted) return
@@ -283,7 +309,7 @@ export function useCreator() {
     await ensureTask(); await flush()
     const result = await api.start(task.value!.id, kind, task.value!.revision, crypto.randomUUID())
     writeJob(scope, task.value!.id, result.id)
-    job.value = result; waitLong.value = false
+    job.value = result; waitLong.value = false; trackWait(result.id)
     await poll(result.id)
   }
   function analyze() {
@@ -364,9 +390,9 @@ export function useCreator() {
   const leave = (event: BeforeUnloadEvent) => { persist(); if (dirty.value && localStorageError.value) { event.preventDefault(); event.returnValue = '' } }
   window.addEventListener('beforeunload', leave)
   onBeforeUnmount(() => { disposed = true; stop(); pollAbort.abort(); if (timer) clearTimeout(timer); window.removeEventListener('beforeunload', leave) })
-  return { task, draft, templates, visibleTemplates, template, loading, busy, operation, error, requestId, conflict,
+  return { task, draft, templates, visibleTemplates, template, loading, busy, operation, error, requestId, errorCode, errorDetails, conflict,
     saving, saveError, localStorageError, dirty, recovered, recoveryText, checked, job, waitLong, step, currentPreview, canConfirm,
-    saveLabel, progressLabel, pollPaused, initialize, analyze, confirmAndRender, save, chooseTemplate, sample,
+    waitStartedAt, saveLabel, progressLabel, pollPaused, initialize, analyze, confirmAndRender, save, chooseTemplate, sample,
     restore, discardRecovery, reloadServer, upload, removeImage, download, fieldRequired, changeScenario, retryJob,
     sessionLost, reconnect, crossSessionRecovery, restoringJob, styleFilter, recommendedIds, beforeFields, proposedFields, keepField, exportScale, prepareLayout, applyLayout }
 }
