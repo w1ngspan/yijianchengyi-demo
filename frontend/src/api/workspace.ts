@@ -2,7 +2,12 @@ import { request } from './client'
 import type { Schemas } from './types'
 
 export interface Account { id: string; address: string; nickname: string; role: string; banned: boolean; createdAt: string }
-export interface Identity { account: Account | null; verificationMode: string; anonymousTaskCount: number }
+export interface Identity {
+  account: Account | null
+  verificationMode: string
+  verificationChannels?: { email: boolean; sms: boolean }
+  anonymousTaskCount: number
+}
 export interface Verification { challengeId: string; expiresIn: number; mode: string; developmentCode?: string; message?: string }
 export type Material = Schemas['Asset'] & { name: string; tags: string[]; revision: number; visibility: 'private' | 'pending' | 'public' | 'rejected'; reviewNote: string | null; generatedMode: string | null; favorite: boolean; owned: boolean; thumbnailUrl: string }
 const json = (body: unknown, method = 'POST') => ({ method, body: JSON.stringify(body) })

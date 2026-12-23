@@ -11,6 +11,7 @@ from email.message import EmailMessage
 from uuid import uuid4
 
 from app.errors import ApiError
+from app.services import huawei_sms
 from app.services.studio import now, require
 
 
@@ -39,6 +40,12 @@ def initialize(database):
                 created_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
                 consumed INTEGER NOT NULL DEFAULT 0
             );
+            CREATE INDEX IF NOT EXISTS verification_address_time
+                ON verification_codes(address, created_at);
+            CREATE TABLE IF NOT EXISTS verification_dispatches (
+                id TEXT PRIMARY KEY, channel TEXT NOT NULL, address TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS login_attempts (
                 address TEXT PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0,
                 window_started TEXT NOT NULL, blocked_until TEXT
@@ -55,10 +62,28 @@ def initialize(database):
             )
 
 
+def _email_address(value):
+    # A single mailbox, never a display name, group or recipient list.
+    return bool(
+        re.fullmatch(
+            r"[a-z0-9!#$%&'*+/=?^_{}|~.-]{1,64}@"
+            r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}",
+            value,
+            re.ASCII | re.IGNORECASE,
+        )
+        and not value.startswith(".")
+        and ".." not in value
+        and ".@" not in value
+    )
+
+
 def normalized_address(address):
     value = address.strip().lower()
+    phone = re.fullmatch(r"(?:\+86[ \t]*)?(1[3-9][0-9]{9})", value)
+    if phone:
+        return phone[1]
     require(
-        bool(re.fullmatch(r"[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,30}|1[3-9]\d{9}", value)),
+        bool(re.fullmatch(r"[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,30}", value)),
         422,
         "VALIDATION_ERROR",
         "请输入有效邮箱或中国大陆手机号",
@@ -154,6 +179,103 @@ def raw_session(service, token):
     return row["id"]
 
 
+def mail_configured(settings):
+    return bool(
+        (settings.smtp_host or "").strip()
+        and (settings.smtp_user or "").strip()
+        and settings.smtp_password
+        and settings.smtp_password.get_secret_value().strip()
+        and _email_address(settings.smtp_from or settings.smtp_user)
+    )
+
+
+def verification_channels(settings):
+    if settings.verification_mode == "development":
+        enabled = settings.app_env != "production"
+        return {"email": enabled, "sms": enabled}
+    return {
+        "email": mail_configured(settings) and settings.verification_email_daily_limit > 0,
+        "sms": huawei_sms.configured(settings) and settings.verification_sms_daily_limit > 0,
+    }
+
+
+def _send_email(settings, address, code, purpose):
+    sender = settings.smtp_from or settings.smtp_user
+    label = "注册" if purpose == "register" else "重置密码"
+    message = EmailMessage()
+    message["Subject"] = f"一键成艺{label}验证码"
+    message["From"], message["To"] = sender, address
+    message.set_content(f"您正在{label}，验证码为 {code}，10 分钟内有效。请勿向他人透露。")
+    starttls = settings.smtp_security == "starttls" or (
+        settings.smtp_security == "auto" and settings.smtp_port == 587
+    )
+    context = ssl.create_default_context()
+    try:
+        with (
+            smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=10)
+            if starttls
+            else smtplib.SMTP_SSL(
+                settings.smtp_host, settings.smtp_port, timeout=10, context=context
+            )
+        ) as smtp:
+            if starttls:
+                smtp.starttls(context=context)
+            smtp.login(settings.smtp_user, settings.smtp_password.get_secret_value())
+            refused = smtp.send_message(message, from_addr=sender, to_addrs=[address])
+            if refused:
+                raise smtplib.SMTPRecipientsRefused(refused)
+    except (OSError, smtplib.SMTPException, ValueError):
+        raise ApiError(503, "VERIFICATION_SEND_FAILED", "邮件验证码发送失败，请稍后重试") from None
+
+
+def _reserve_dispatch(connection, channel, address, identifier, stamp, limit):
+    # Commit the reservation before network I/O. Count provider failures as attempts too.
+    connection.execute(
+        "DELETE FROM verification_dispatches WHERE created_at<=?",
+        ((stamp - timedelta(days=1)).isoformat(),),
+    )
+    recent = connection.execute(
+        "SELECT MAX(created_at) AS latest, count(*) AS total FROM verification_dispatches WHERE address=?",
+        (address,),
+    ).fetchone()
+    require(
+        not recent["latest"] or recent["latest"] <= (stamp - timedelta(seconds=60)).isoformat(),
+        429,
+        "VERIFICATION_RATE_LIMIT",
+        "验证码发送频繁，请等待 60 秒后重试",
+    )
+    total = connection.execute(
+        "SELECT count(*) FROM verification_dispatches WHERE channel=?", (channel,)
+    ).fetchone()[0]
+    require(
+        total < limit and recent["total"] < 10,
+        429,
+        "VERIFICATION_RATE_LIMIT",
+        "已达到验证码发送限额，请稍后再试",
+    )
+    connection.execute(
+        "INSERT INTO verification_dispatches (id, channel, address, created_at) VALUES (?,?,?,?)",
+        (identifier, channel, address, stamp.isoformat()),
+    )
+
+
+def _activate_code(connection, identifier, address, purpose, code, stamp):
+    connection.execute(
+        "UPDATE verification_codes SET consumed=1 WHERE address=? AND purpose=?", (address, purpose)
+    )
+    connection.execute(
+        "INSERT INTO verification_codes VALUES (?,?,?,?,?,?,0,0)",
+        (
+            identifier,
+            address,
+            purpose,
+            hashlib.sha256(f"{identifier}:{code}".encode()).hexdigest(),
+            (stamp + timedelta(minutes=10)).isoformat(),
+            stamp.isoformat(),
+        ),
+    )
+
+
 def issue_code(service, address, purpose):
     address = normalized_address(address)
     settings = service.settings
@@ -164,16 +286,17 @@ def issue_code(service, address, purpose):
         "VERIFICATION_NOT_CONFIGURED",
         "生产环境尚未配置验证码发送服务",
     )
-    if not development:
-        require("@" in address, 503, "SMS_NOT_CONFIGURED", "短信服务尚未配置，可使用邮箱验证")
-        require(
-            all(
-                [settings.smtp_host, settings.smtp_user, settings.smtp_password, settings.smtp_from]
-            ),
-            503,
-            "VERIFICATION_NOT_CONFIGURED",
-            "邮件验证码服务配置不完整",
-        )
+    channel = "email" if "@" in address else "sms"
+    if channel == "email":
+        require(_email_address(address), 422, "VALIDATION_ERROR", "请输入有效的单个邮箱地址")
+    channels = verification_channels(settings)
+    if not channels[channel]:
+        if channel == "sms":
+            hint = "，请使用邮箱验证" if channels["email"] else "，请联系管理员"
+            raise ApiError(503, "SMS_NOT_CONFIGURED", "短信验证码尚未开通" + hint)
+        hint = "，请使用手机号验证" if channels["sms"] else "，请联系管理员"
+        raise ApiError(503, "VERIFICATION_NOT_CONFIGURED", "邮件验证码尚未开通" + hint)
+
     identifier, code = str(uuid4()), f"{secrets.randbelow(1000000):06d}"
     stamp = datetime.now(UTC)
     with service.db.transaction() as connection:
@@ -188,46 +311,40 @@ def issue_code(service, address, purpose):
             "VERIFICATION_RATE_LIMIT",
             "验证码发送频繁，请等待 60 秒后重试",
         )
-        connection.execute(
-            "UPDATE verification_codes SET consumed=1 WHERE address=? AND purpose=?",
-            (address, purpose),
-        )
-        connection.execute(
-            "INSERT INTO verification_codes VALUES (?,?,?,?,?,?,0,0)",
-            (
-                identifier,
-                address,
-                purpose,
-                hashlib.sha256(f"{identifier}:{code}".encode()).hexdigest(),
-                (stamp + timedelta(minutes=10)).isoformat(),
-                stamp.isoformat(),
-            ),
-        )
+        if development:
+            _activate_code(connection, identifier, address, purpose, code, stamp)
+        else:
+            limit = (
+                settings.verification_email_daily_limit
+                if channel == "email"
+                else settings.verification_sms_daily_limit
+            )
+            _reserve_dispatch(connection, channel, address, identifier, stamp, limit)
+
     if not development:
-        message = EmailMessage()
-        message["Subject"], message["From"], message["To"] = (
-            "一键成艺验证码",
-            settings.smtp_from,
-            address,
-        )
-        message.set_content(f"您的验证码为 {code}，10 分钟内有效。请勿向他人透露。")
-        try:
-            with smtplib.SMTP_SSL(
-                settings.smtp_host,
-                settings.smtp_port,
-                timeout=10,
-                context=ssl.create_default_context(),
-            ) as smtp:
-                smtp.login(settings.smtp_user, settings.smtp_password.get_secret_value())
-                smtp.send_message(message)
-        except (OSError, smtplib.SMTPException):
-            with service.db.transaction() as connection:
-                connection.execute("DELETE FROM verification_codes WHERE id=?", (identifier,))
-            raise ApiError(503, "VERIFICATION_SEND_FAILED", "验证码发送失败，请稍后重试") from None
+        if channel == "email":
+            _send_email(settings, address, code, purpose)
+        else:
+            huawei_sms.send(settings, address, code)
+        # A failed resend must not invalidate the previous unexpired challenge.
+        with service.db.transaction() as connection:
+            latest = connection.execute(
+                "SELECT id FROM verification_dispatches WHERE address=? ORDER BY created_at DESC LIMIT 1",
+                (address,),
+            ).fetchone()
+            require(
+                latest
+                and latest["id"] == identifier
+                and datetime.now(UTC) < stamp + timedelta(minutes=10),
+                409,
+                "VERIFICATION_SUPERSEDED",
+                "本次验证码已失效，请使用最近一次发送的验证码",
+            )
+            _activate_code(connection, identifier, address, purpose, code, stamp)
     response = {
         "challengeId": identifier,
         "expiresIn": 600,
-        "mode": "development" if development else "smtp",
+        "mode": "development" if development else ("smtp" if channel == "email" else "sms"),
     }
     if development:
         response.update(developmentCode=code, message="开发验证码：仅供本机演示，未发送邮件或短信")
@@ -242,6 +359,13 @@ def consume_code(service, address, purpose, identifier, code):
             "SELECT * FROM verification_codes WHERE id=? AND address=? AND purpose=?",
             (identifier, address, purpose),
         ).fetchone()
+        if row and service.settings.app_env == "production":
+            # Never accept a code exposed by a development instance sharing this database.
+            if not connection.execute(
+                "SELECT 1 FROM verification_dispatches WHERE id=? AND address=?",
+                (identifier, address),
+            ).fetchone():
+                row = None
         if row and not row["consumed"] and row["expires_at"] > now() and row["attempts"] < 5:
             valid = hmac.compare_digest(
                 row["code_hash"], hashlib.sha256(f"{identifier}:{code}".encode()).hexdigest()
