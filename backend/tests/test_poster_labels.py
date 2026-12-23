@@ -94,7 +94,11 @@ def test_poster_samples_recommend_templates_and_use_the_same_remote_extraction(s
     assert result["fields"] == fields
     assert len(requests) == 1
     assert requests[0]["extractedFields"] == fields
-    assert requests[0]["rawText"] == raw
+    assert task["rawText"] == raw
+    if sample == "A":
+        assert requests[0]["rawText"] == "\n".join(filter(None, fields.values()))
+    else:
+        assert requests[0]["rawText"] == raw
 
 
 def test_poster_body_keeps_source_order_and_puts_action_last():
