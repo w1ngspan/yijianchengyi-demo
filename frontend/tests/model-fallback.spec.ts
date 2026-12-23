@@ -45,6 +45,7 @@ function creatorState() {
     task: ref<Task | null>(null), draft: reactive<Draft>({ rawText: '活动资料', scenario: 'poster', style: null, templateId: null, assetIds: [], fields: emptyFields() }),
     template: ref(null), templates: ref([{ id: 'poster-fresh-v2', scenario: 'poster' }]), visibleTemplates: ref([]),
     pollPaused: ref(false), loading: ref(false), busy: ref(false), operation: ref(''), error: ref(''), requestId: ref(''),
+    errorCode: ref(''), errorDetails: ref<Record<string, unknown>>({}), waitStartedAt: ref(0),
     conflict: ref(false), saveError: ref(''), dirty: ref(false), recovered: ref(null), recoveryText: ref(''), checked: ref([]), job: ref(null),
     waitLong: ref(false), step: ref(1), currentPreview: ref(false), canConfirm: ref(false), saveLabel: ref('已保存'), progressLabel: ref(''),
     sessionLost: ref(false), crossSessionRecovery: ref(false), restoringJob: ref(false), styleFilter: ref('all'), recommendedIds: ref<string[]>([]),
